@@ -1311,3 +1311,81 @@ Windows 会把 PID 复用给**任何**新进程 → `process.kill(pid, 0)` 成�
 
 **同源提醒**：这跟本文件 #100（Windows EPERM 排查铁律）是同一类问题 ——
 **Windows 上"进程级"的判活/占用手感都不可靠，必须落到"属性/时间戳"这类客观证据上**。
+
+## 85. 自定义 Agent preset 卡片「加载失败」：子行 Config 漏必填字段 → 激活抛错（2026-11-06 实战）
+
+**现象**：`plugin_manager install_bundle` 成功、profile `dsh.bundles` 有记录、
+`Config.listConfigs` 里新增行 `status: schema`，但 Web 的预设卡片红框「加载失败」。
+
+**最重要的误判点**：`status: schema` 只证明**声明行**（`@deepseek-ai/dsh-agent-preset`）激活。
+真正的挂载在 `dsh-agent-preset-registry` 的 `mountPreset()` 里，是**另一套** scope 树，失败不影响声明行。
+所以「schema 有 = 挂上了」是错的。
+
+**真因（本次）**：preset 子行里有两条没写 config，而这两个插件的 Config 字段是必填的：
+- `@deepseek-ai/dsh-tool-fs-search` 缺 `sampleOverCapGlobResults: false`
+- `@deepseek-ai/dsh-tool-todo` 缺 `allowParallelInProgress: true`
+
+缺配置 → 插件构造抛错 → `auditRows` 记 failed → `mountPreset` 抛错 → 卡片「加载失败」。
+
+**定位方法（不需要 UI、不需要重启宿主）：beacon 二分**
+
+1. 写一个 beacon 插件（Cordis 默认导出 `{ name, inject, apply }`）：`apply` 里 3 秒定时器写一个带 tag 的文件，
+   并用 `ctx.effect(() => () => clearTimeout(t))` 注册清理。
+   - 挂载**成功** → scope 存活 → 定时器触发 → 落文件；
+   - 挂载**被拒** → registry `await scope.dispose()` → 定时器被清 → 不落文件。
+2. 临时建一个 diag bundle，声明多个 probe preset，每个 = 若干待测行 + beacon 行
+   （beacon 用 `name: 'file:///C:/.../beacon.mjs'` 绝对 URL，Cordis 接受）。
+3. `install_bundle` 后数秒看 `~/.dsh/pentest-beacon-<tag>.txt` 是否出现；
+   `set_bundle enabled:false → true` 即可反复重挂，**不用重启 DSH**。
+4. 二分到单行，再对照官方 preset 的同名行补齐 config。
+
+**另一条被证伪的假设（留档，别重踩）**：曾以为子插件按「bundle 目录」解析模块、bundle 在 profile 外导致
+MODULE_NOT_FOUND。查 `mountPreset` 实现后证伪：`activate()` 用 `scope.ctx.extend({ baseUrl: record.context.baseUrl })`，
+baseUrl 来自 **registry 自己**的上下文，与声明 patch 的位置无关；给 bundle 加 `node_modules` junction 后故障依旧。
+
+**通用结论**：自建 preset 时，凡是官方标准预设里**带 config 的行**，照抄那份 config；不要顺手省略。
+**mountPreset 的失败模式只有三种**：子行激活失败 / 服务泄漏（provider 未 `isolate`）/ 缺 scope。
+
+## 86. DSH 桌面版用的是 `desktop` profile（内置 dsh 0.2.2），不是 `web`：装错 profile = 怎么重启都不出现（2026-11-28 dsh-new-chat 实战）
+
+**现象**：给桌面版侧边栏加按钮插件，装在 `~/.dsh/profiles/web` 时：`dsh --profile web --dump-config` 有 entry、独立 web probe（3110）上按钮与点击全部正常；但桌面应用重启多次仍看不到按钮。
+
+**根因**：
+- 桌面版服务进程命令行即证据：`…dsh-desktop-host/lib/index.js "…resources/app/dsh" %USERPROFILE%\.dsh\profiles\desktop …` —— 用的是 **desktop profile + 内置 dsh 0.2.2-rc.1**；`profiles/web` 是全局 CLI/web 的 0.1.7 环境，两者互不影响。
+- 全局 CLI 拒绝管理 desktop profile：`dsh --profile desktop --dump-config` → `error: profile "desktop" is managed exclusively by the Electron application`。
+- 桌面 profile 的合法 CLI 入口是 `@deepseek-ai/dsh-desktop-host/lib/cli.js`（`manageDesktopProfile: true` + 内置 pnpm），但它会触发 pnpm 全量解析，弱网下可卡死。
+
+**定位（3 条命令）**：
+```powershell
+Get-CimInstance Win32_Process -Filter "Name = 'DeepSeek Harness.exe'" | Where-Object { $_.CommandLine -match 'dsh-desktop-host' } | Select-Object CommandLine
+Get-Content "…\resources\app\dsh\node_modules\@deepseek-ai\dsh\package.json" | Select-String version
+dir "$env:USERPROFILE\.dsh\profiles\desktop"
+```
+
+**可行安装法（不改 dependencies，避开 lock 全量重解析）**：
+1. `desktop/node_modules/<pkg>` 建立 junction → 插件源码目录；
+2. `desktop/package.json` 的 `dsh.profile.bundles` 追加包名；**不要**同时加 `dependencies`（否则 pnpm 判定 lock 过期 → 全量解析 → 弱网下 registry.npmjs.org 逐个 20–30s 超时并重试）；
+3. 插件目录的 `node_modules` junction 指向 **desktop** 的 `node_modules`（schemastery 等宿主依赖从插件真实路径解析）；
+4. 彻底退出 Electron 主进程后重启。
+
+**副产品坑**：`pnpm add link:…` 会先写 `package.json` + `node_modules` 链接，但 `pnpm-lock.yaml` 迟迟不更新（卡在 registry 元数据解析），进程空转（CPU≈0）。确认 package/链接就绪后可直接终止；不想长期 lock 不一致就回退 dependencies 改动，只留 bundles + 链接。
+
+## 87. DSH 0.2.2 客户端注入验证：CSS 前缀会变、`/plugins/<id>/client.js` 404 不代表没加载、`session.create` 的 cwd 语义
+
+- **CSS module 前缀跨版本会变**：0.1.7 是 `hHd-Xa_newSession`，0.2.2 是 `wtg9ga_newSession`；但**语义后缀稳定**。DOM 注入用 `button[class*="newSession"]` + `aria-label`（新建会话 / New session）双保险。
+- **直连 `/plugins/<pkg>/client.js` 返回 404 是正常的**：boot graph 用合并 URL `plugins/??<pkg>/client.js&rev=<hash>` 提供（首页 `<link rel=preload>` 与 `__DSH_BOOT__` 可见）。判断是否加载：grep 首页 HTML 里的包名/合并 URL。
+- **桌面版 HTTP 有登录闸门**（未登录 401），curl 无法验证 boot；最直接自证是 Electron 远程调试：`--remote-debugging-port=9333` 重启 → `curl 127.0.0.1:9333/json/list` 取 `dsh-app://app/` → `puppeteer.connect({browserWSEndpoint})` 查按钮、程序化 `click()`、观察 `POST /api/session/create` 与 composer 状态。**验证完必须去掉调试参数重启**（调试端口是本地攻击面）。
+- **`session.create`**：`workspaceId` 与 `cwd` 互斥（都带 → `gateway/bad-request`）；只带 `cwd` 创建的就是“未分组”会话（host：`cwd = workspace?.path ?? request.cwd ?? process.cwd()`）。客户端等价写法：`ctx.sessions.create({ cwd })` → `ctx.uiWorkspace.openSession(id)`。未分组会话 hero 显示“选择工作区开始”，但 composer 可编辑、可直接发消息。
+
+**本次验证证据模板**：
+```
+STATE {"hasBtn":true,"text":"新对话","prevClass":"wtg9ga_newSession","bootMentions":9}
+CLICK {"before":12654,"after":12728}
+```
+
+## 88. git-bash `ln -sfn` 建 Windows 插件链接会静默降级为「目录复制」：改源码不生效（2026-12-16 dsh-goal-lock 实战）
+
+**现象**：`cd ~/.dsh/profiles/desktop/node_modules && ln -sfn /d/.../dsh-goal-lock dsh-goal-lock` 后 `ls` 正常、`import('dsh-goal-lock')` 正常；但后续改源码、重启 DSH，日志里仍是旧行为（加载日志里新加的 tag 不出现）。
+**根因**：git-bash（MSYS）无 symlink 权限时 `ln -s` 静默退化成**复制整个目录**；`Get-Item <link> | Select LinkType` 为空（正常其它插件是 `Junction`）。profile 读的是旧快照，改 `D:/job/developer/DSH/plugin/<x>` 源码对运行实例无效。
+**解法**：Windows 上一律用 Junction：先删掉被复制出来的目录，再 `New-Item -ItemType Junction -Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\<pkg>" -Target 'D:\job\developer\DSH\plugin\<pkg>'`。验证：`Get-Item <link> | Select LinkType,Target` 必须显示 `Junction` + 目标源码路径，或直接 grep 新标记代码确认 profile 侧文件已同步。
+**顺带**：host 插件源码改动**不会**热重载（cordis loader 只在条目/配置重载时重新 apply）；改 lib 后必须重启 rc.5。`cordis.patch.yml` 改配置有时会在新建 preset 会话/重载时被重新 apply，看到新的一条 `[<plugin>] loaded` 不代表源码也重载了——加载日志里带一个版本 tag 才能确认新代码已生效。
