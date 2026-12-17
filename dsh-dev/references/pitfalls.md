@@ -1389,3 +1389,10 @@ CLICK {"before":12654,"after":12728}
 **根因**：git-bash（MSYS）无 symlink 权限时 `ln -s` 静默退化成**复制整个目录**；`Get-Item <link> | Select LinkType` 为空（正常其它插件是 `Junction`）。profile 读的是旧快照，改 `D:/job/developer/DSH/plugin/<x>` 源码对运行实例无效。
 **解法**：Windows 上一律用 Junction：先删掉被复制出来的目录，再 `New-Item -ItemType Junction -Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\<pkg>" -Target 'D:\job\developer\DSH\plugin\<pkg>'`。验证：`Get-Item <link> | Select LinkType,Target` 必须显示 `Junction` + 目标源码路径，或直接 grep 新标记代码确认 profile 侧文件已同步。
 **顺带**：host 插件源码改动**不会**热重载（cordis loader 只在条目/配置重载时重新 apply）；改 lib 后必须重启 rc.5。`cordis.patch.yml` 改配置有时会在新建 preset 会话/重载时被重新 apply，看到新的一条 `[<plugin>] loaded` 不代表源码也重载了——加载日志里带一个版本 tag 才能确认新代码已生效。
+
+## 89. `ctx.userQuestions.ask` 拒绝子代理会话（DELEGATED_CALLER）：依赖人工确认的闸门必须对 `header.origin === 'subagent'` 放行（2026-12-17 dsh-goal-lock 实战）
+
+**现象**：红队模式的子代理会话（会话文件为裸 uuid、`header` 含 `"origin":"subagent"` + `parentSession` + `delegationDepth`）里，插件工具调用 `ctx.userQuestions.ask({ agent: exec.agent, ... })` 抛 `human interaction is unavailable while the calling agent is owned by another live agent; include the unresolved question or decision in the child agent's final result`（code `DELEGATED_CALLER`）。子代理拿不到用户确认 → 对齐永远过不了 → `write` 被闸门拦住 → 子代理卡死/绕路（用 pwsh 写文件），实测跑了 20 分钟。
+**根因**：`dsh-user-questions` 的 `assertLiveRoot()` 明确拒绝 `agent.session.header.origin === 'subagent'` 的调用者（只有 root agent 能弹人工确认）。闸门如果对子代理也拦截、又只能靠人工确认解除，就是死锁。
+**解法**：插件在首创会话状态时判断 `session.header?.origin === 'subagent'` → 直接 `aligned=true/adopted` 自动放行（对齐由主代理负责）；`align_before_work` 在子代理会话直接返回提示文本、不调用 `userQuestions.ask`。
+**验证**：会话日志解压（`zstd -dc <session>/session.v4.jsonl.zstd`）可见 header `"origin":"subagent"` 与 `DELEGATED_CALLER` 报错原文；修复后单测补「header.origin=subagent 自动放行、不强弹确认」用例。
